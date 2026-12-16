@@ -52,8 +52,12 @@ CREATE TABLE IF NOT EXISTS public.user_settings (
   revision_intervals INT[] DEFAULT ARRAY[1, 3, 7, 14],
   performance_targets JSONB DEFAULT '[{"stage":"Baseline Diagnostic","min":0,"max":0},{"stage":"End of Week 2","min":70,"max":85},{"stage":"End of Week 4","min":90,"max":105},{"stage":"Week 5","min":105,"max":115},{"stage":"Final Preparation","min":115,"max":125}]'::jsonb,
   timetable_blocks JSONB,
+  app_state_snapshot JSONB,
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Add snapshot column if user_settings table already exists
+ALTER TABLE public.user_settings ADD COLUMN IF NOT EXISTS app_state_snapshot JSONB;
 
 -- 3. Study Attempts
 CREATE TABLE IF NOT EXISTS public.study_attempts (
@@ -195,22 +199,33 @@ ALTER TABLE public.practice_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mock_tests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.revision_schedule ENABLE ROW LEVEL SECURITY;
 
+-- Drop existing policies safely so script can be re-run idempotently
+DROP POLICY IF EXISTS "Users manage own profile" ON public.profiles;
+DROP POLICY IF EXISTS "Users manage own settings" ON public.user_settings;
+DROP POLICY IF EXISTS "Users manage own attempts" ON public.study_attempts;
+DROP POLICY IF EXISTS "Users manage own schedule" ON public.study_schedule;
+DROP POLICY IF EXISTS "Users manage own sessions" ON public.study_sessions;
+DROP POLICY IF EXISTS "Users manage own topic progress" ON public.topic_progress;
+DROP POLICY IF EXISTS "Users manage own practice" ON public.practice_records;
+DROP POLICY IF EXISTS "Users manage own mocks" ON public.mock_tests;
+DROP POLICY IF EXISTS "Users manage own revisions" ON public.revision_schedule;
+
 -- RLS Policies (Users can only CRUD their own records)
-CREATE POLICY "Users manage own profile" ON public.profiles FOR ALL USING (auth.uid() = id);
-CREATE POLICY "Users manage own settings" ON public.user_settings FOR ALL USING (auth.uid() = user_id);
-CREATE POLICY "Users manage own attempts" ON public.study_attempts FOR ALL USING (auth.uid() = user_id);
-CREATE POLICY "Users manage own schedule" ON public.study_schedule FOR ALL USING (auth.uid() = user_id);
-CREATE POLICY "Users manage own sessions" ON public.study_sessions FOR ALL USING (auth.uid() = user_id);
-CREATE POLICY "Users manage own topic progress" ON public.topic_progress FOR ALL USING (auth.uid() = user_id);
-CREATE POLICY "Users manage own practice" ON public.practice_records FOR ALL USING (auth.uid() = user_id);
-CREATE POLICY "Users manage own mocks" ON public.mock_tests FOR ALL USING (auth.uid() = user_id);
-CREATE POLICY "Users manage own revisions" ON public.revision_schedule FOR ALL USING (auth.uid() = user_id);
+CREATE POLICY "Users manage own profile" ON public.profiles FOR ALL USING (auth.uid() = id) WITH CHECK (auth.uid() = id);
+CREATE POLICY "Users manage own settings" ON public.user_settings FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users manage own attempts" ON public.study_attempts FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users manage own schedule" ON public.study_schedule FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users manage own sessions" ON public.study_sessions FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users manage own topic progress" ON public.topic_progress FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users manage own practice" ON public.practice_records FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users manage own mocks" ON public.mock_tests FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users manage own revisions" ON public.revision_schedule FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
 -- Indexes for fast date queries
-CREATE INDEX idx_schedule_user_date ON public.study_schedule(user_id, scheduled_date);
-CREATE INDEX idx_sessions_user_date ON public.study_sessions(user_id, session_date);
-CREATE INDEX idx_practice_user_date ON public.practice_records(user_id, practice_date);
-CREATE INDEX idx_revision_user_due ON public.revision_schedule(user_id, due_date);
+CREATE INDEX IF NOT EXISTS idx_schedule_user_date ON public.study_schedule(user_id, scheduled_date);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_date ON public.study_sessions(user_id, session_date);
+CREATE INDEX IF NOT EXISTS idx_practice_user_date ON public.practice_records(user_id, practice_date);
+CREATE INDEX IF NOT EXISTS idx_revision_user_due ON public.revision_schedule(user_id, due_date);
 `;
 
 const ENV_EXAMPLE_CONTENT = `# .env.example
@@ -337,7 +352,6 @@ function addDaysStr(dateStr, days) {
 }
 
 function generateAttempt1Schedule() {
-  // Exact 42-day schedule: Dec 17, 2026 – Jan 27, 2027
   const rawPlan = [
     // WEEK 1: Foundation Building (Dec 17 - Dec 23)
     { date: '2026-12-17', week: 'Week 1', phase: 'Foundation Building', lr: 'Series and Patterns', qa: 'Number System', varc: 'Parts of Speech', ar: 'Figure Series', rev: 'Daily Error Log & Formula Sheet', type: 'Study' },
@@ -415,7 +429,6 @@ function generateAttempt1Schedule() {
 }
 
 function generateAttempt2Schedule() {
-  // Distinct 59-day schedule: Feb 1, 2027 – Mar 31, 2027 (every single date populated)
   const rawPlan = [
     // WEEK 1: Performance Analysis & Foundation Repair (Feb 1 - Feb 7)
     { date: '2027-02-01', week: 'Week 1', phase: 'Performance Analysis & Foundation Repair', lr: 'Attempt 1 LR Section Autopsy', qa: 'Attempt 1 QA Section Autopsy', varc: 'Attempt 1 VARC Error Review', ar: 'Attempt 1 AR Speed Audit', rev: 'Document Top Weaknesses from Attempt 1', type: 'Analysis' },
@@ -548,7 +561,7 @@ class LightweightSupabaseClient {
       body: JSON.stringify({ email, password })
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.msg || data.error_description || 'Signup failed');
+    if (!res.ok) throw new Error(data.msg || data.error_description || data.message || 'Signup failed');
     if (data.access_token) this.session = data;
     return data;
   }
@@ -560,7 +573,7 @@ class LightweightSupabaseClient {
       body: JSON.stringify({ email, password })
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.msg || data.error_description || 'Login failed');
+    if (!res.ok) throw new Error(data.msg || data.error_description || data.message || 'Login failed');
     this.session = data;
     return data;
   }
@@ -576,14 +589,19 @@ class LightweightSupabaseClient {
   }
 
   async upsert(table, payload, onConflict = '') {
-    if (!this.isConfigured() || !this.session?.user?.id) return null;
+    if (!this.isConfigured() || !this.session?.user?.id) {
+      throw new Error('Not signed in with active Supabase session');
+    }
     const query = onConflict ? `?on_conflict=${onConflict}` : '';
     const res = await fetch(`${this.url}/rest/v1/${table}${query}`, {
       method: 'POST',
       headers: this.headers({ Prefer: 'resolution=merge-duplicates,return=representation' }),
       body: JSON.stringify(payload)
     });
-    if (!res.ok) throw new Error(`Supabase sync error on ${table}`);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.message || errBody.hint || `Supabase sync error (${res.status}) on ${table}`);
+    }
     return res.json();
   }
 
@@ -628,7 +646,6 @@ function formatDisplayDate(dateStr) {
 }
 
 function getSmartDefaultDate() {
-  // Real system date, clamped sensibly if user wants to preview Attempt 1 or Attempt 2
   const now = new Date();
   const y = now.getFullYear();
   const m = String(now.getMonth() + 1).padStart(2, '0');
@@ -692,7 +709,7 @@ function getDefaultAppState() {
     activeAttempt: 1,
     selectedDate: getSmartDefaultDate(),
     schedule: [...generateAttempt1Schedule(), ...generateAttempt2Schedule()],
-    sessionsByDate: {}, // { 'YYYY-MM-DD': { b1: { status, actualSeconds, notes, plannedQuestions } } }
+    sessionsByDate: {},
     syllabus,
     practiceRecords: [
       {
@@ -762,7 +779,6 @@ function getDefaultAppState() {
 // 5. MAIN APPLICATION COMPONENT
 // ============================================================================
 export default function App() {
-  // Load persisted state
   const [appState, setAppState] = useState(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -788,7 +804,7 @@ export default function App() {
 
   // Active study session timer state
   const [runningBlockId, setRunningBlockId] = useState(null);
-  const [timerMode, setTimerMode] = useState('countdown'); // 'countdown' | 'stopwatch'
+  const [timerMode, setTimerMode] = useState('countdown');
 
   // Supabase Auth & Sync state
   const [supabaseUser, setSupabaseUser] = useState(null);
@@ -814,11 +830,16 @@ export default function App() {
     }, 3500);
   };
 
-  // Supabase client instance
-  const sbClient = useMemo(
-    () => new LightweightSupabaseClient(appState.settings.supabaseUrl, appState.settings.supabaseAnonKey),
-    [appState.settings.supabaseUrl, appState.settings.supabaseAnonKey]
-  );
+  // Supabase client instance (preserve session across state updates)
+  const sbSessionRef = useRef(null);
+  const sbClient = useMemo(() => {
+    const client = new LightweightSupabaseClient(
+      appState.settings.supabaseUrl,
+      appState.settings.supabaseAnonKey
+    );
+    client.session = sbSessionRef.current;
+    return client;
+  }, [appState.settings.supabaseUrl, appState.settings.supabaseAnonKey]);
 
   // Active timer ticker
   useEffect(() => {
@@ -851,7 +872,6 @@ export default function App() {
     return () => clearInterval(interval);
   }, [runningBlockId]);
 
-  // Derived data for selectedDate & activeAttempt
   const selectedDate = appState.selectedDate;
   const activeAttempt = appState.activeAttempt;
 
@@ -888,7 +908,6 @@ export default function App() {
     );
   }, [appState.revisions, selectedDate]);
 
-  // Compute daily timetable blocks enriched with today's topic & session state
   const todayBlocks = useMemo(() => {
     const daySessions = appState.sessionsByDate[selectedDate] || {};
     return appState.settings.timetableBlocks.map((blk) => {
@@ -919,7 +938,6 @@ export default function App() {
     });
   }, [appState.settings.timetableBlocks, appState.sessionsByDate, selectedDate, currentScheduleItem]);
 
-  // Global KPI metrics
   const metrics = useMemo(() => {
     const totalTopics = appState.syllabus.length;
     const completedTopics = appState.syllabus.filter((t) => t.status === 'Completed').length;
@@ -933,7 +951,6 @@ export default function App() {
     const actualTodaySecs = studyBlocks.reduce((acc, b) => acc + (b.actualSeconds || 0), 0);
     const remainingTodayMins = Math.max(0, Math.round((plannedTodaySecs - actualTodaySecs) / 60));
 
-    // Total cumulative study hours across all dates
     let totalSecondsAll = 0;
     const activeDates = new Set();
     Object.entries(appState.sessionsByDate).forEach(([dt, blks]) => {
@@ -946,7 +963,6 @@ export default function App() {
     });
     const totalStudyHours = (totalSecondsAll / 3600).toFixed(1);
 
-    // Streak calculation
     let streak = 0;
     let checkDate = selectedDate;
     for (let i = 0; i < 120; i++) {
@@ -957,14 +973,12 @@ export default function App() {
         streak++;
         checkDate = addDaysStr(checkDate, -1);
       } else if (i === 0) {
-        // Check yesterday if today isn't finished yet
         checkDate = addDaysStr(checkDate, -1);
       } else {
         break;
       }
     }
 
-    // Exam countdown
     const targetExamDate =
       activeAttempt === 1
         ? appState.settings.attempt1ConfirmedDate || appState.settings.attempt1WindowStart
@@ -976,7 +990,6 @@ export default function App() {
       (Date.UTC(ty, tm - 1, td) - Date.UTC(sy, sm - 1, sd)) / (1000 * 60 * 60 * 24)
     );
 
-    // Upcoming mock test
     const upcomingMock = appState.schedule
       .filter(
         (s) =>
@@ -1047,7 +1060,6 @@ export default function App() {
         }
       };
 
-      // Check if all study blocks for today are completed -> mark schedule item Completed
       const studyBlocks = prev.settings.timetableBlocks.filter((b) => !b.isBreak);
       const allDone = studyBlocks.every((b) => updatedDaySessions[b.id]?.status === 'Completed');
 
@@ -1116,7 +1128,6 @@ export default function App() {
     });
   };
 
-  // Smart Rescheduler: finds lightest upcoming slot without overloading next day's 3-hr limit
   const handleSmartReschedule = (scheduleItemId, targetDateOverride = null) => {
     setAppState((prev) => {
       const targetItem = prev.schedule.find((s) => s.id === scheduleItemId);
@@ -1124,13 +1135,11 @@ export default function App() {
 
       let chosenDate = targetDateOverride;
       if (!chosenDate) {
-        // Look ahead starting +2 days so we don't overload tomorrow's 3-hour evening window
         for (let offset = 2; offset <= 21; offset++) {
           const candidate = addDaysStr(prev.selectedDate, offset);
           const existingOnDay = prev.schedule.filter(
             (s) => s.attempt_number === targetItem.attempt_number && s.scheduled_date === candidate
           );
-          // Prefer revision/buffer days or days with only 1 scheduled entry
           if (
             existingOnDay.length === 0 ||
             (existingOnDay.length === 1 && existingOnDay[0].activity_type === 'Revision & Test')
@@ -1184,7 +1193,6 @@ export default function App() {
         if (updates.status === 'Completed' && topic.status !== 'Completed') {
           merged.date_completed = prev.selectedDate;
           if (!merged.date_started) merged.date_started = prev.selectedDate;
-          // Auto-schedule 4 spaced repetition revisions (+1, +3, +7, +14 days)
           const intervals = prev.settings.revisionIntervals || [1, 3, 7, 14];
           intervals.forEach((days, idx) => {
             newRevisions.push({
@@ -1231,10 +1239,33 @@ export default function App() {
         authMode === 'login'
           ? await sbClient.signIn(authEmail, authPassword)
           : await sbClient.signUp(authEmail, authPassword);
-      setSupabaseUser(res.user || { email: authEmail });
+      sbSessionRef.current = sbClient.session;
+      const loggedUser = res.user || sbClient.session?.user || { email: authEmail };
+      setSupabaseUser(loggedUser);
       setAuthModalOpen(false);
+      if (!sbClient.session?.access_token) {
+        setSyncStatus('Confirm Email');
+        showToast('Account created! Turn OFF "Confirm email" in Supabase Auth, then Sign In.', 'warning');
+        return;
+      }
       setSyncStatus('Connected');
-      showToast(`Signed in as ${authEmail}`);
+      const rows = await sbClient.select('user_settings', loggedUser.id).catch(() => null);
+      if (rows && rows[0]?.app_state_snapshot) {
+        setAppState((prev) => ({
+          ...prev,
+          ...rows[0].app_state_snapshot,
+          settings: {
+            ...prev.settings,
+            ...(rows[0].app_state_snapshot.settings || {}),
+            supabaseUrl: prev.settings.supabaseUrl,
+            supabaseAnonKey: prev.settings.supabaseAnonKey
+          }
+        }));
+        setSyncStatus('Synced');
+        showToast(`Signed in & restored cloud data for ${authEmail}!`);
+      } else {
+        showToast(`Signed in as ${authEmail}. Click "Sync Now" to push data.`);
+      }
     } catch (err) {
       setSyncStatus('Auth Error');
       showToast(err.message, 'error');
@@ -1248,6 +1279,7 @@ export default function App() {
     }
     try {
       setSyncStatus('Syncing...');
+      const { supabaseAnonKey, ...safeSettings } = appState.settings;
       await sbClient.upsert('user_settings', {
         user_id: supabaseUser.id,
         work_start: appState.settings.workStart,
@@ -1261,10 +1293,12 @@ export default function App() {
         exam_pattern: appState.settings.examPattern,
         revision_intervals: appState.settings.revisionIntervals,
         performance_targets: appState.settings.performanceTargets,
-        timetable_blocks: appState.settings.timetableBlocks
+        timetable_blocks: appState.settings.timetableBlocks,
+        app_state_snapshot: { ...appState, settings: safeSettings },
+        updated_at: new Date().toISOString()
       }, 'user_id');
       setSyncStatus('Synced');
-      showToast('Settings & progress synced to Supabase!');
+      showToast('All study progress synced to Supabase!');
     } catch (err) {
       setSyncStatus('Sync Failed');
       showToast(err.message, 'error');
@@ -1468,6 +1502,7 @@ export default function App() {
               <button
                 onClick={async () => {
                   await sbClient.signOut();
+                  sbSessionRef.current = null;
                   setSupabaseUser(null);
                   setSyncStatus('Local Ready');
                 }}
@@ -1503,7 +1538,7 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 min-w-0 overflow-y-auto">
-        {/* Top Context Bar (Date Selector + Work-Life Evening Guardrail Badge) */}
+        {/* Top Context Bar */}
         <div
           className={`sticky top-0 z-20 px-4 sm:px-8 py-3.5 border-b backdrop-blur flex flex-wrap items-center justify-between gap-3 ${
             darkMode ? 'bg-slate-950/90 border-slate-800' : 'bg-white/90 border-slate-200'
@@ -1801,7 +1836,6 @@ function DashboardView({
     todayBlocks.find((b) => !b.isBreak && b.status !== 'Completed') ||
     todayBlocks[0];
 
-  // Quick weekly hours chart data
   const weeklyChartData = useMemo(() => {
     const arr = [];
     for (let i = 6; i >= 0; i--) {
@@ -1817,7 +1851,6 @@ function DashboardView({
     return arr;
   }, [appState.selectedDate, appState.sessionsByDate]);
 
-  // Subject mastery chart data
   const subjectProgressData = useMemo(() => {
     const sections = ['Logical Reasoning', 'Abstract Reasoning', 'Quantitative Aptitude', 'Verbal Ability & RC'];
     return sections.map((sec) => {
@@ -1835,7 +1868,6 @@ function DashboardView({
 
   return (
     <div className="space-y-6">
-      {/* Top Hero Banner */}
       <div className="rounded-2xl bg-gradient-to-r from-indigo-600 via-violet-600 to-purple-700 p-6 text-white shadow-md">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="space-y-1.5">
@@ -1951,9 +1983,8 @@ function DashboardView({
         </div>
       </div>
 
-      {/* Main Smart Planner Row: Active Session Timer + Next Recommended Topic */}
+      {/* Main Smart Planner Row */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Live Focus Session Card */}
         <div className={`lg:col-span-2 p-5 rounded-2xl border ${cardClass} flex flex-col justify-between`}>
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -2020,7 +2051,6 @@ function DashboardView({
             )}
           </div>
 
-          {/* Today's 4-Subject Roadmap Strip */}
           {currentScheduleItem && (
             <div className={`mt-4 pt-4 border-t grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs ${darkMode ? 'border-slate-800' : 'border-slate-100'}`}>
               <div className={`p-2.5 rounded-xl ${darkMode ? 'bg-slate-800/70' : 'bg-slate-50'}`}>
@@ -2043,7 +2073,6 @@ function DashboardView({
           )}
         </div>
 
-        {/* Next Recommended Topic Card */}
         <div className={`p-5 rounded-2xl border ${cardClass} flex flex-col justify-between`}>
           <div>
             <div className="flex items-center justify-between mb-3">
@@ -2100,7 +2129,6 @@ function DashboardView({
 
       {/* Today's Timetable Compact + Pending Queue + Today's Revisions */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Today's Timetable List */}
         <div className={`lg:col-span-2 p-5 rounded-2xl border ${cardClass}`}>
           <div className="flex items-center justify-between mb-4">
             <div>
@@ -2189,9 +2217,7 @@ function DashboardView({
           </div>
         </div>
 
-        {/* Right Column: Smart Pending Queue + Today's Revisions */}
         <div className="space-y-6">
-          {/* Smart Pending Queue */}
           <div className={`p-5 rounded-2xl border ${cardClass}`}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-sm flex items-center gap-1.5">
@@ -2231,7 +2257,6 @@ function DashboardView({
             )}
           </div>
 
-          {/* Today's Revisions */}
           <div className={`p-5 rounded-2xl border ${cardClass}`}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-bold text-sm flex items-center gap-1.5">
@@ -2531,7 +2556,6 @@ function TimetableView({
                   </p>
                 </div>
 
-                {/* Timer & Action Controls */}
                 <div className="flex flex-col sm:flex-row lg:flex-col items-start sm:items-center lg:items-end justify-between gap-3">
                   <div className="text-right">
                     <div className="text-2xl font-mono font-extrabold tabular-nums">
@@ -2578,7 +2602,6 @@ function TimetableView({
                 </div>
               </div>
 
-              {/* Personal Notes Box */}
               <div className="mt-3 pt-3 border-t border-slate-200/60 dark:border-slate-800">
                 <input
                   type="text"
@@ -2845,8 +2868,8 @@ function StudyCalendarView({
   subTextClass,
   darkMode
 }) {
-  const [viewMode, setViewMode] = useState('monthly'); // 'daily' | 'weekly' | 'monthly'
-  const [currentMonth, setCurrentMonth] = useState(() => appState.selectedDate.slice(0, 7)); // 'YYYY-MM'
+  const [viewMode, setViewMode] = useState('monthly');
+  const [currentMonth, setCurrentMonth] = useState(() => appState.selectedDate.slice(0, 7));
 
   const monthDays = useMemo(() => {
     const [y, m] = currentMonth.split('-').map(Number);
@@ -3207,7 +3230,6 @@ function SyllabusTrackerView({ appState, onUpdateTopic, cardClass, subTextClass,
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
-                {/* Status Selector */}
                 <div>
                   <label className={`block text-[10px] font-bold uppercase mb-1 ${subTextClass}`}>Status</label>
                   <select
@@ -3230,7 +3252,6 @@ function SyllabusTrackerView({ appState, onUpdateTopic, cardClass, subTextClass,
                   </select>
                 </div>
 
-                {/* Confidence 1-5 */}
                 <div>
                   <label className={`block text-[10px] font-bold uppercase mb-1 ${subTextClass}`}>
                     Confidence (1–5)
@@ -3254,7 +3275,6 @@ function SyllabusTrackerView({ appState, onUpdateTopic, cardClass, subTextClass,
                   </div>
                 </div>
 
-                {/* Questions Practised */}
                 <div>
                   <label className={`block text-[10px] font-bold uppercase mb-1 ${subTextClass}`}>
                     Qs Practised
@@ -3272,7 +3292,6 @@ function SyllabusTrackerView({ appState, onUpdateTopic, cardClass, subTextClass,
                   />
                 </div>
 
-                {/* Accuracy % */}
                 <div>
                   <label className={`block text-[10px] font-bold uppercase mb-1 ${subTextClass}`}>
                     Accuracy %
@@ -3348,7 +3367,6 @@ function PracticeTrackerView({ appState, setAppState, cardClass, subTextClass, d
     };
 
     setAppState((prev) => {
-      // Also update syllabus topic stats automatically
       const updatedSyllabus = prev.syllabus.map((t) => {
         if (t.section === form.subject && t.name === form.topic) {
           const totalQs = (t.questions_practised || 0) + Number(form.attempted);
@@ -3663,13 +3681,11 @@ function MockTestTrackerView({ appState, setAppState, cardClass, subTextClass, d
     showToast('Mock test deleted.', 'info');
   };
 
-  // Evaluate latest mock score against Performance Targets
   const latestMock = appState.mockTests[appState.mockTests.length - 1];
   const targetBenchmark = useMemo(() => {
     if (!latestMock) return null;
     const count = appState.mockTests.length;
     const targets = appState.settings.performanceTargets;
-    // Map mock progression to target stages
     let activeTarget = targets[1] || { stage: 'End of Week 2', min: 70, max: 85 };
     if (count >= 6) activeTarget = targets[4] || { stage: 'Final Preparation', min: 115, max: 125 };
     else if (count >= 4) activeTarget = targets[3] || { stage: 'Week 5', min: 105, max: 115 };
@@ -3963,7 +3979,6 @@ function MockTestTrackerView({ appState, setAppState, cardClass, subTextClass, d
           </div>
         </div>
 
-        {/* Post-Mock Structured Analysis */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs pt-2">
           <div>
             <label className="block font-semibold mb-1">Three Strongest Topics</label>
@@ -4145,7 +4160,6 @@ function RevisionPlannerView({
         </p>
       </div>
 
-      {/* Quick Schedule Form */}
       <form onSubmit={handleManualSchedule} className={`p-4 rounded-2xl border ${cardClass} flex flex-wrap items-end gap-3 text-xs`}>
         <div>
           <label className="block font-semibold mb-1">Section</label>
@@ -4380,10 +4394,33 @@ function SettingsAndSetupView({ appState, setAppState, cardClass, subTextClass, 
   };
 
   const handleCopyText = (key, text) => {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    showToast(`Copied ${key} to clipboard!`);
-    setTimeout(() => setCopiedKey(''), 2500);
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(() => {
+        setCopiedKey(key);
+        showToast(`Copied ${key} to clipboard!`);
+        setTimeout(() => setCopiedKey(''), 2500);
+      }).catch(() => fallbackCopy(key, text));
+    } else {
+      fallbackCopy(key, text);
+    }
+  };
+
+  const fallbackCopy = (key, text) => {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+      setCopiedKey(key);
+      showToast(`Copied ${key} to clipboard!`);
+      setTimeout(() => setCopiedKey(''), 2500);
+    } catch {
+      showToast('Unable to auto-copy; please use the Download button.', 'warning');
+    }
   };
 
   const downloadFile = (filename, content, mime = 'text/plain') => {
